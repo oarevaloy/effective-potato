@@ -40,7 +40,7 @@ export function pickSecretWords(count: number = BOARD_COUNT): string[] {
 export const KEYBOARD_ROWS: readonly (readonly string[])[] = [
   ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'],
   ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', 'Ñ'],
-  ['ENTER', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', 'BACK'],
+  ['BACK', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', 'ENTER'],
 ];
 
 export const VALID_LETTER_REGEX = /^[A-ZÑ]$/;

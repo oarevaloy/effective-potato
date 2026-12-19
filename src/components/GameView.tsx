@@ -244,31 +244,49 @@ export function GameView({
 
   const solvedCount = room.boards.filter((b) => Boolean(b.solvedByUid)).length;
 
+  const isPlaying = room.status === 'playing';
+
   return (
-    <div className="min-h-screen bg-[#0b0f17] text-slate-100">
-      <div className="mx-auto flex max-w-6xl flex-col gap-3 px-3 py-3 sm:px-5 sm:py-4">
+    <div
+      className={[
+        'bg-[#0b0f17] text-slate-100',
+        isPlaying ? 'h-[100dvh] overflow-hidden' : 'min-h-screen',
+      ].join(' ')}
+    >
+      <div
+        className={[
+          'mx-auto flex flex-col',
+          isPlaying
+            ? 'h-full max-w-6xl gap-1.5 px-2 py-1.5 sm:gap-3 sm:px-4 sm:py-3'
+            : 'max-w-6xl gap-3 px-3 py-3 sm:px-5 sm:py-4',
+        ].join(' ')}
+      >
         {/* Top bar */}
-        <header className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-800/80 bg-slate-900/75 px-3 py-2.5">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <header
+          className={[
+            'flex shrink-0 items-center justify-between gap-2 rounded-2xl border border-slate-800/80 bg-slate-900/75',
+            isPlaying ? 'px-2 py-1.5 sm:px-3 sm:py-2' : 'flex-wrap px-3 py-2.5',
+          ].join(' ')}
+        >
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={onLeave}
-              className="rounded-xl border border-slate-700/80 bg-slate-800/70 p-2 text-slate-300 transition hover:bg-slate-700 hover:text-white"
+              className="rounded-xl border border-slate-700/80 bg-slate-800/70 p-1.5 sm:p-2 text-slate-300 transition hover:bg-slate-700 hover:text-white"
               title="Salir al inicio"
             >
               <ArrowLeft className="h-4 w-4" />
             </button>
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h1 className="truncate font-display text-sm sm:text-base font-bold text-white">
+              <div className="flex items-center gap-1.5">
+                <h1 className="truncate font-display text-xs sm:text-base font-bold text-white">
                   {room.name}
                 </h1>
-                <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[10px] font-semibold text-slate-300">
+                <span className="rounded-md bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300">
                   {solvedCount}/4
                 </span>
               </div>
-              <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                <span>Código:</span>
+              <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] text-slate-400">
                 <button
                   type="button"
                   onClick={copyCode}
@@ -281,24 +299,24 @@ export function GameView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               onClick={copyInviteLink}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/80 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-700"
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-700/80 bg-slate-800/70 px-2.5 py-1.5 text-[11px] sm:text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:bg-slate-700"
             >
               {copiedLink ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Share2 className="h-3.5 w-3.5" />}
-              Invitar
+              <span className="hidden xs:inline sm:inline">Invitar</span>
             </button>
 
             {isHost && room.status === 'waiting' && (
               <button
                 type="button"
                 onClick={onStartGame}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-1.5 font-display text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3 py-1.5 font-display text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
-                Iniciar partida
+                Iniciar
               </button>
             )}
 
@@ -306,7 +324,7 @@ export function GameView({
               <button
                 type="button"
                 onClick={onResetGame}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-1.5 font-display text-xs font-bold text-slate-950 transition hover:bg-amber-300"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3 py-1.5 font-display text-xs font-bold text-slate-950 transition hover:bg-amber-300"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Nueva ronda
@@ -316,7 +334,9 @@ export function GameView({
         </header>
 
         {/* Player Bar & Timer */}
-        <PlayerBar room={room} currentUid={currentUid} secondsLeft={secondsLeft} />
+        <div className="shrink-0">
+          <PlayerBar room={room} currentUid={currentUid} secondsLeft={secondsLeft} />
+        </div>
 
         {/* Waiting Room Banner */}
         {room.status === 'waiting' && (
@@ -352,17 +372,17 @@ export function GameView({
 
         {/* Finished Match Podium */}
         {room.status === 'finished' && (
-          <div className="rounded-3xl border border-amber-500/35 bg-gradient-to-br from-amber-950/30 via-slate-900/90 to-emerald-950/25 p-5">
-            <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="rounded-3xl border border-amber-500/35 bg-gradient-to-br from-amber-950/30 via-slate-900/90 to-emerald-950/25 p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
-                <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-amber-400/20 text-amber-300">
-                  <Trophy className="h-6 w-6" />
+                <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-amber-400/20 text-amber-300">
+                  <Trophy className="h-5 w-5" />
                 </div>
                 <div>
-                  <p className="text-xs font-semibold uppercase tracking-wider text-amber-300">
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-amber-300">
                     Partida finalizada
                   </p>
-                  <h2 className="font-display text-xl font-bold text-white">
+                  <h2 className="font-display text-lg sm:text-xl font-bold text-white">
                     {leaderboard[0]
                       ? `¡Ganó ${leaderboard[0].name} con ${leaderboard[0].score} pts!`
                       : '¡Fin de la partida!'}
@@ -373,7 +393,7 @@ export function GameView({
                 <button
                   type="button"
                   onClick={onResetGame}
-                  className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-4 py-2.5 font-display text-sm font-bold text-slate-950 transition hover:bg-amber-300"
+                  className="inline-flex items-center gap-2 rounded-xl bg-amber-400 px-4 py-2 font-display text-xs sm:text-sm font-bold text-slate-950 transition hover:bg-amber-300"
                 >
                   <RotateCcw className="h-4 w-4" />
                   Jugar otra ronda
@@ -385,10 +405,10 @@ export function GameView({
 
         {/* Floating Toast */}
         {toast && (
-          <div className="pointer-events-none fixed left-1/2 top-20 z-50 -translate-x-1/2">
+          <div className="pointer-events-none fixed left-1/2 top-16 z-50 -translate-x-1/2">
             <div
               className={[
-                'animate-toast-in rounded-xl border px-4 py-2 text-xs sm:text-sm font-semibold shadow-2xl backdrop-blur-md',
+                'animate-toast-in rounded-xl border px-3.5 py-1.5 text-xs sm:text-sm font-semibold shadow-2xl backdrop-blur-md whitespace-nowrap',
                 toast.tone === 'success'
                   ? 'border-emerald-400/50 bg-emerald-950/90 text-emerald-200'
                   : toast.tone === 'error'
@@ -401,10 +421,17 @@ export function GameView({
           </div>
         )}
 
-        {/* 4 Wordle Grids */}
+        {/* 4 Wordle Grids — ALWAYS 2x2 visible simultaneously on mobile, 4-up on desktop */}
         {room.status !== 'waiting' && (
           <>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div
+              className={[
+                'mx-auto grid w-full grid-cols-2 gap-1.5 sm:gap-3 lg:grid-cols-4',
+                isPlaying
+                  ? 'min-h-0 flex-1 max-w-[420px] grid-rows-2 lg:max-w-none lg:flex-none lg:my-auto lg:grid-rows-1'
+                  : 'max-w-lg lg:max-w-none',
+              ].join(' ')}
+            >
               {room.boards.map((board) => (
                 <BoardCard
                   key={board.index}
@@ -414,6 +441,7 @@ export function GameView({
                   currentDraft={draft}
                   shakeRow={shakeBoard === board.index}
                   players={room.players}
+                  playerOrder={room.playerOrder}
                   gameFinished={room.status === 'finished'}
                   onSelect={() => {
                     setSelectedBoard(board.index);
@@ -424,15 +452,15 @@ export function GameView({
             </div>
 
             {/* Keyboard */}
-            {room.status === 'playing' && (
-              <div className="sticky bottom-2 mt-1 rounded-2xl border border-slate-800/80 bg-slate-900/90 p-2.5 sm:p-3 shadow-2xl backdrop-blur-md">
+            {isPlaying && (
+              <div className="shrink-0 pt-0.5 pb-1 sm:pt-1">
                 <Keyboard
                   letterStates={keyboardStates}
                   disabled={!isMyTurn || submitting || isBoardClosed(activeBoard)}
+                  draftLength={draft.length}
                   onKeyPress={handleKeyPress}
                   onEnter={() => void handleEnter()}
                   onBackspace={handleBackspace}
-                  selectedBoardNumber={selectedBoard + 1}
                 />
               </div>
             )}
