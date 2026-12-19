@@ -1,0 +1,11 @@
+{
+  "apiKey": "AIzaSyCI1Zy3i0ZTy9KsSccPyD1L10FFF1VaSZ8",
+  "appId": "1:38830470593:web:8d747a61a63a29dc2d2b40",
+  "authDomain": "palabraduelo-es.firebaseapp.com",
+  "messagingSenderId": "38830470593",
+  "projectId": "palabraduelo-es",
+  "projectNumber": "38830470593",
+  "storageBucket": "palabraduelo-es.firebasestorage.app",
+  "version": "2",
+  "firestoreDatabaseId": "spelldown-db"
+}

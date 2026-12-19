@@ -1,0 +1,472 @@
+rules_version = '2';
+
+// Assumed Data Model:
+//   Collection: rooms (doc ID: roomCode matching ^[A-Z0-9]{4,8}$)
+//     - code: string (immutable, 4..8 chars, matches roomCode)
+//     - name: string (1..40 chars)
+//     - hostUid: string (immutable, UID of verified host osarlo22@gmail.com; no host email stored in doc)
+//     - status: string ('waiting' | 'playing' | 'finished')
+//     - players: map<uid, PlayerInfo> (1..8 entries, keys match playerOrder)
+//     - playerOrder: list<string> (1..8 unique UIDs)
+//     - boards: list<BoardState> (exactly 4 boards, index 0..3, secret len 5, guesses <= 6)
+//     - currentTurnIndex: int (0..playerOrder.size()-1)
+//     - currentTurnUid: string | null
+//     - turnStartedAt: number (epoch ms, tightly bounded to request.time on game transitions)
+//     - turnDurationSec: int (20..120)
+//     - consecutiveTimeouts: int (0..6)
+//     - roundNumber: int (0..200)
+//     - lastEvent: map | null (strict keys/types/sizes)
+//     - createdAt: number (immutable, >= 0)
+//     - updatedAt: number (>= 0, tightly bounded to request.time on transitions)
+//
+// Access Matrix:
+//   /rooms/{roomCode}:
+//     - get: any authenticated user (including anonymous guests who know the room code)
+//     - list: verified host only, filtered to resource.data.hostUid == request.auth.uid
+//     - create: verified host osarlo22@gmail.com only (initial waiting state, empty unsolved boards)
+//     - update:
+//         (a) host owning the room (start/reset/manage; immutable identity fields locked)
+//         (b) any authenticated user joining a 'waiting' room (append-only own UID, initial stats 0)
+//             or renaming own entry (locking immutable player metadata)
+//         (c) active turn holder submitting a guess before turn deadline (no grace window,
+//             exactly 1 open board advances with append-only guesses, strict clue enum check,
+//             solvedByUid bound to word == secret, score delta bound to GuessEntry.points,
+//             wordsSolved delta bound to actual solve transition, 3 untouched boards == old)
+//         (d) room participant advancing turn after server clock deadline expires (boards and
+//             players unchanged, round-robin turn advance, validated timeout/finish lastEvent)
+//     - delete: verified host owning the room only
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isHost() {
+      return isAuthenticated()
+        && request.auth.token.email == 'osarlo22@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidStatus(status) {
+      return status == 'waiting' || status == 'playing' || status == 'finished';
+    }
+
+    function isValidClue(c) {
+      return c is string && (c == 'correct' || c == 'present' || c == 'absent');
+    }
+
+    // Tight 3-second clock skew tolerance; turnDurationSec >= 20 prevents instant forced timeouts
+    function isNearServerTime(tsMs) {
+      return tsMs is number
+        && tsMs >= request.time.toMillis() - 3000
+        && tsMs <= request.time.toMillis() + 3000;
+    }
+
+    function isValidPlayer(p, expectedUid) {
+      return p is map
+        && hasRequiredFields(p, [
+          'uid', 'name', 'score', 'isHost', 'isAnonymous',
+          'color', 'joinedAt', 'wordsSolved', 'turnsPlayed'
+        ])
+        && hasOnlyAllowedFields(p, [
+          'uid', 'name', 'score', 'isHost', 'isAnonymous',
+          'color', 'joinedAt', 'wordsSolved', 'turnsPlayed'
+        ])
+        && p.uid is string
+        && p.uid == expectedUid
+        && p.name is string
+        && p.name.size() >= 1
+        && p.name.size() <= 24
+        && p.score is int
+        && p.score >= 0
+        && p.score <= 2000
+        && p.isHost is bool
+        && p.isAnonymous is bool
+        && p.color is string
+        && p.color.size() >= 4
+        && p.color.size() <= 20
+        && p.joinedAt is number
+        && p.joinedAt >= 0
+        && p.wordsSolved is int
+        && p.wordsSolved >= 0
+        && p.wordsSolved <= 4
+        && p.turnsPlayed is int
+        && p.turnsPlayed >= 0
+        && p.turnsPlayed <= 100;
+    }
+
+    function isValidGuessEntry(g, expectedUid, expectedName) {
+      return g is map
+        && hasRequiredFields(g, ['word', 'clues', 'byUid', 'byName', 'points', 'at'])
+        && hasOnlyAllowedFields(g, ['word', 'clues', 'byUid', 'byName', 'points', 'at'])
+        && g.word is string
+        && g.word.size() == 5
+        && g.clues is list
+        && g.clues.size() == 5
+        && isValidClue(g.clues[0])
+        && isValidClue(g.clues[1])
+        && isValidClue(g.clues[2])
+        && isValidClue(g.clues[3])
+        && isValidClue(g.clues[4])
+        && g.byUid is string
+        && g.byUid == expectedUid
+        && g.byName is string
+        && g.byName == expectedName
+        && g.points is int
+        && g.points >= 0
+        && g.points <= 95
+        && g.at is number
+        && isNearServerTime(g.at);
+    }
+
+    function isValidBoard(b, expectedIdx) {
+      return b is map
+        && hasRequiredFields(b, [
+          'index', 'secret', 'guesses', 'solvedByUid',
+          'solvedByName', 'exhausted', 'revealedExact', 'revealedCounts'
+        ])
+        && hasOnlyAllowedFields(b, [
+          'index', 'secret', 'guesses', 'solvedByUid',
+          'solvedByName', 'exhausted', 'revealedExact', 'revealedCounts'
+        ])
+        && b.index is int
+        && b.index == expectedIdx
+        && b.secret is string
+        && b.secret.size() == 5
+        && b.guesses is list
+        && b.guesses.size() <= 6
+        && (b.solvedByUid == null || (b.solvedByUid is string && b.solvedByUid.size() <= 128))
+        && (b.solvedByName == null || (b.solvedByName is string && b.solvedByName.size() <= 24))
+        && b.exhausted is bool
+        && b.revealedExact is map
+        && b.revealedExact.keys().size() <= 5
+        && b.revealedCounts is map
+        && b.revealedCounts.keys().size() <= 27;
+    }
+
+    function isFreshEmptyBoard(b) {
+      return b.guesses.size() == 0
+        && b.solvedByUid == null
+        && b.solvedByName == null
+        && b.exhausted == false
+        && b.revealedExact.keys().size() == 0
+        && b.revealedCounts.keys().size() == 0;
+    }
+
+    function isBoardClosed(b) {
+      return b.solvedByUid != null || b.exhausted == true || b.guesses.size() >= 6;
+    }
+
+    function guessPrefixPreserved(oldG, newG) {
+      return (oldG.size() == 0)
+        || (oldG.size() == 1 && newG[0] == oldG[0])
+        || (oldG.size() == 2 && newG[0] == oldG[0] && newG[1] == oldG[1])
+        || (oldG.size() == 3 && newG[0] == oldG[0] && newG[1] == oldG[1] && newG[2] == oldG[2])
+        || (oldG.size() == 4 && newG[0] == oldG[0] && newG[1] == oldG[1] && newG[2] == oldG[2] && newG[3] == oldG[3])
+        || (oldG.size() == 5 && newG[0] == oldG[0] && newG[1] == oldG[1] && newG[2] == oldG[2] && newG[3] == oldG[3] && newG[4] == oldG[4]);
+    }
+
+    function validSingleBoardAdvanceAndStats(oldBoard, newBoard, oldPlayer, newPlayer, uid) {
+      return !isBoardClosed(oldBoard)
+        && newBoard.index == oldBoard.index
+        && newBoard.secret == oldBoard.secret
+        && newBoard.guesses.size() == oldBoard.guesses.size() + 1
+        && guessPrefixPreserved(oldBoard.guesses, newBoard.guesses)
+        && isValidGuessEntry(newBoard.guesses[oldBoard.guesses.size()], uid, oldPlayer.name)
+        && newPlayer.score == oldPlayer.score + newBoard.guesses[oldBoard.guesses.size()].points
+        && (
+          (newBoard.guesses[oldBoard.guesses.size()].word == newBoard.secret
+            && newBoard.solvedByUid == uid
+            && newBoard.solvedByName == oldPlayer.name
+            && newBoard.exhausted == false
+            && newPlayer.wordsSolved == oldPlayer.wordsSolved + 1)
+          || (newBoard.guesses[oldBoard.guesses.size()].word != newBoard.secret
+            && newBoard.solvedByUid == null
+            && newBoard.solvedByName == null
+            && newPlayer.wordsSolved == oldPlayer.wordsSolved
+            && ((newBoard.guesses.size() == 6 && newBoard.exhausted == true)
+                || (newBoard.guesses.size() < 6 && newBoard.exhausted == false)))
+        );
+    }
+
+    function exactlyOneBoardAdvancedWithStats(oldBoards, newBoards, oldPlayer, newPlayer, uid) {
+      return (validSingleBoardAdvanceAndStats(oldBoards[0], newBoards[0], oldPlayer, newPlayer, uid)
+              && newBoards[1] == oldBoards[1]
+              && newBoards[2] == oldBoards[2]
+              && newBoards[3] == oldBoards[3])
+        || (newBoards[0] == oldBoards[0]
+            && validSingleBoardAdvanceAndStats(oldBoards[1], newBoards[1], oldPlayer, newPlayer, uid)
+            && newBoards[2] == oldBoards[2]
+            && newBoards[3] == oldBoards[3])
+        || (newBoards[0] == oldBoards[0]
+            && newBoards[1] == oldBoards[1]
+            && validSingleBoardAdvanceAndStats(oldBoards[2], newBoards[2], oldPlayer, newPlayer, uid)
+            && newBoards[3] == oldBoards[3])
+        || (newBoards[0] == oldBoards[0]
+            && newBoards[1] == oldBoards[1]
+            && newBoards[2] == oldBoards[2]
+            && validSingleBoardAdvanceAndStats(oldBoards[3], newBoards[3], oldPlayer, newPlayer, uid));
+    }
+
+    function isValidLastEvent(ev) {
+      return ev == null || (
+        ev is map
+        && ev.keys().hasAll(['type', 'playerName', 'at'])
+        && ev.keys().hasOnly(['type', 'playerName', 'boardIndex', 'word', 'points', 'at'])
+        && ev.type is string
+        && (ev.type == 'guess' || ev.type == 'solve' || ev.type == 'exhaust'
+            || ev.type == 'timeout' || ev.type == 'start' || ev.type == 'finish')
+        && ev.playerName is string
+        && ev.playerName.size() >= 1
+        && ev.playerName.size() <= 24
+        && ev.at is number
+        && ev.at >= 0
+        && (!('boardIndex' in ev) || (ev.boardIndex is int && ev.boardIndex >= 0 && ev.boardIndex <= 3))
+        && (!('word' in ev) || (ev.word is string && ev.word.size() <= 5))
+        && (!('points' in ev) || (ev.points is int && ev.points >= 0 && ev.points <= 95))
+      );
+    }
+
+    function isValidRoom(data, roomCode) {
+      return hasRequiredFields(data, [
+          'code', 'name', 'hostUid', 'status',
+          'players', 'playerOrder', 'boards',
+          'currentTurnIndex', 'currentTurnUid',
+          'turnStartedAt', 'turnDurationSec',
+          'consecutiveTimeouts', 'roundNumber',
+          'lastEvent', 'createdAt', 'updatedAt'
+        ])
+        && hasOnlyAllowedFields(data, [
+          'code', 'name', 'hostUid', 'status',
+          'players', 'playerOrder', 'boards',
+          'currentTurnIndex', 'currentTurnUid',
+          'turnStartedAt', 'turnDurationSec',
+          'consecutiveTimeouts', 'roundNumber',
+          'lastEvent', 'createdAt', 'updatedAt'
+        ])
+        && data.code is string
+        && data.code == roomCode
+        && data.code.matches("^[A-Z0-9]{4,8}$")
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 40
+        && data.hostUid is string
+        && data.hostUid.size() >= 1
+        && data.hostUid.size() <= 128
+        && isValidStatus(data.status)
+        && data.players is map
+        && data.players.size() >= 1
+        && data.players.size() <= 8
+        && data.playerOrder is list
+        && data.playerOrder.size() >= 1
+        && data.playerOrder.size() <= 8
+        && data.playerOrder.size() == data.playerOrder.toSet().size()
+        && data.playerOrder.toSet() == data.players.keys().toSet()
+        && data.boards is list
+        && data.boards.size() == 4
+        && isValidBoard(data.boards[0], 0)
+        && isValidBoard(data.boards[1], 1)
+        && isValidBoard(data.boards[2], 2)
+        && isValidBoard(data.boards[3], 3)
+        && data.currentTurnIndex is int
+        && data.currentTurnIndex >= 0
+        && data.currentTurnIndex < data.playerOrder.size()
+        && (data.currentTurnUid == null || (data.currentTurnUid is string && data.currentTurnUid in data.playerOrder))
+        && data.turnStartedAt is number
+        && data.turnStartedAt >= 0
+        && data.turnDurationSec is int
+        && data.turnDurationSec >= 20
+        && data.turnDurationSec <= 120
+        && data.consecutiveTimeouts is int
+        && data.consecutiveTimeouts >= 0
+        && data.consecutiveTimeouts <= 6
+        && data.roundNumber is int
+        && data.roundNumber >= 0
+        && data.roundNumber <= 200
+        && isValidLastEvent(data.lastEvent)
+        && data.createdAt is number
+        && data.createdAt >= 0
+        && data.updatedAt is number
+        && data.updatedAt >= 0;
+    }
+
+    function isNextTurnValid(oldRoom, newRoom) {
+      return newRoom.currentTurnIndex == (oldRoom.currentTurnIndex + 1) % oldRoom.playerOrder.size()
+        && newRoom.currentTurnUid == oldRoom.playerOrder[newRoom.currentTurnIndex];
+    }
+
+    function allBoardsClosed(boards) {
+      return isBoardClosed(boards[0])
+        && isBoardClosed(boards[1])
+        && isBoardClosed(boards[2])
+        && isBoardClosed(boards[3]);
+    }
+
+    function isHostManagingRoom() {
+      return isHost()
+        && resource.data.hostUid == request.auth.uid
+        && areImmutableFieldsUnchanged(['code', 'hostUid', 'createdAt']);
+    }
+
+    function isGuestJoiningWaitingRoom() {
+      return isAuthenticated()
+        && resource.data.status == 'waiting'
+        && areImmutableFieldsUnchanged([
+          'code', 'name', 'hostUid', 'status', 'boards',
+          'currentTurnIndex', 'currentTurnUid', 'turnStartedAt',
+          'turnDurationSec', 'consecutiveTimeouts', 'roundNumber',
+          'lastEvent', 'createdAt'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['players', 'playerOrder', 'updatedAt'])
+        && request.resource.data.players.diff(resource.data.players).affectedKeys().hasOnly([request.auth.uid])
+        && request.auth.uid in request.resource.data.players
+        && isValidPlayer(request.resource.data.players[request.auth.uid], request.auth.uid)
+        && request.resource.data.players[request.auth.uid].isHost == false
+        && request.resource.data.players[request.auth.uid].score == 0
+        && request.resource.data.players[request.auth.uid].wordsSolved == 0
+        && request.resource.data.players[request.auth.uid].turnsPlayed == 0
+        && isNearServerTime(request.resource.data.updatedAt)
+        && (
+          (request.auth.uid in resource.data.playerOrder
+            && request.resource.data.playerOrder == resource.data.playerOrder
+            && request.resource.data.players[request.auth.uid].isAnonymous == resource.data.players[request.auth.uid].isAnonymous
+            && request.resource.data.players[request.auth.uid].color == resource.data.players[request.auth.uid].color
+            && request.resource.data.players[request.auth.uid].joinedAt == resource.data.players[request.auth.uid].joinedAt)
+          || (!(request.auth.uid in resource.data.playerOrder)
+            && request.resource.data.playerOrder == resource.data.playerOrder.concat([request.auth.uid])
+            && isNearServerTime(request.resource.data.players[request.auth.uid].joinedAt))
+        );
+    }
+
+    function isActivePlayerSubmittingGuess() {
+      return isAuthenticated()
+        && resource.data.status == 'playing'
+        && resource.data.currentTurnUid == request.auth.uid
+        && request.time.toMillis() <= resource.data.turnStartedAt + resource.data.turnDurationSec * 1000
+        && areImmutableFieldsUnchanged([
+          'code', 'name', 'hostUid', 'playerOrder', 'turnDurationSec', 'createdAt'
+        ])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'boards', 'players', 'status', 'currentTurnIndex', 'currentTurnUid',
+          'turnStartedAt', 'consecutiveTimeouts', 'roundNumber', 'lastEvent', 'updatedAt'
+        ])
+        && request.resource.data.players.diff(resource.data.players).affectedKeys().hasOnly([request.auth.uid])
+        && request.auth.uid in request.resource.data.players
+        && isValidPlayer(request.resource.data.players[request.auth.uid], request.auth.uid)
+        && request.resource.data.players[request.auth.uid].name == resource.data.players[request.auth.uid].name
+        && request.resource.data.players[request.auth.uid].isHost == resource.data.players[request.auth.uid].isHost
+        && request.resource.data.players[request.auth.uid].isAnonymous == resource.data.players[request.auth.uid].isAnonymous
+        && request.resource.data.players[request.auth.uid].color == resource.data.players[request.auth.uid].color
+        && request.resource.data.players[request.auth.uid].joinedAt == resource.data.players[request.auth.uid].joinedAt
+        && request.resource.data.players[request.auth.uid].turnsPlayed == resource.data.players[request.auth.uid].turnsPlayed + 1
+        && exactlyOneBoardAdvancedWithStats(
+          resource.data.boards,
+          request.resource.data.boards,
+          resource.data.players[request.auth.uid],
+          request.resource.data.players[request.auth.uid],
+          request.auth.uid
+        )
+        && request.resource.data.roundNumber == resource.data.roundNumber + 1
+        && request.resource.data.consecutiveTimeouts == 0
+        && request.resource.data.lastEvent != null
+        && (request.resource.data.lastEvent.type == 'guess'
+            || request.resource.data.lastEvent.type == 'solve'
+            || request.resource.data.lastEvent.type == 'exhaust')
+        && request.resource.data.lastEvent.playerName == resource.data.players[request.auth.uid].name
+        && isNearServerTime(request.resource.data.lastEvent.at)
+        && isNearServerTime(request.resource.data.turnStartedAt)
+        && isNearServerTime(request.resource.data.updatedAt)
+        && (
+          (allBoardsClosed(request.resource.data.boards)
+            && request.resource.data.status == 'finished'
+            && request.resource.data.currentTurnUid == null)
+          || (!allBoardsClosed(request.resource.data.boards)
+            && request.resource.data.status == 'playing'
+            && isNextTurnValid(resource.data, request.resource.data))
+        );
+    }
+
+    function isParticipantAdvancingTimeout() {
+      return isAuthenticated()
+        && resource.data.status == 'playing'
+        && request.auth.uid in resource.data.playerOrder
+        && request.time.toMillis() >= resource.data.turnStartedAt + resource.data.turnDurationSec * 1000
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'currentTurnIndex', 'currentTurnUid',
+          'turnStartedAt', 'consecutiveTimeouts', 'roundNumber',
+          'lastEvent', 'updatedAt'
+        ])
+        && request.resource.data.roundNumber == resource.data.roundNumber + 1
+        && request.resource.data.consecutiveTimeouts == resource.data.consecutiveTimeouts + 1
+        && request.resource.data.lastEvent != null
+        && request.resource.data.lastEvent.playerName == resource.data.players[resource.data.currentTurnUid].name
+        && isNearServerTime(request.resource.data.lastEvent.at)
+        && isNearServerTime(request.resource.data.turnStartedAt)
+        && isNearServerTime(request.resource.data.updatedAt)
+        && (
+          (request.resource.data.consecutiveTimeouts >= 6
+            && request.resource.data.status == 'finished'
+            && request.resource.data.lastEvent.type == 'finish'
+            && request.resource.data.currentTurnUid == null)
+          || (request.resource.data.consecutiveTimeouts < 6
+            && request.resource.data.status == 'playing'
+            && request.resource.data.lastEvent.type == 'timeout'
+            && isNextTurnValid(resource.data, request.resource.data))
+        );
+    }
+
+    match /rooms/{roomCode} {
+      allow get: if isAuthenticated();
+      allow list: if isHost() && resource.data.hostUid == request.auth.uid;
+
+      allow create: if isHost()
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.status == 'waiting'
+        && request.resource.data.roundNumber == 0
+        && request.resource.data.consecutiveTimeouts == 0
+        && request.resource.data.currentTurnIndex == 0
+        && request.resource.data.currentTurnUid == null
+        && request.resource.data.lastEvent == null
+        && request.resource.data.players.size() == 1
+        && request.resource.data.playerOrder == [request.auth.uid]
+        && request.auth.uid in request.resource.data.players
+        && isValidPlayer(request.resource.data.players[request.auth.uid], request.auth.uid)
+        && request.resource.data.players[request.auth.uid].isHost == true
+        && request.resource.data.players[request.auth.uid].score == 0
+        && request.resource.data.players[request.auth.uid].wordsSolved == 0
+        && request.resource.data.players[request.auth.uid].turnsPlayed == 0
+        && isFreshEmptyBoard(request.resource.data.boards[0])
+        && isFreshEmptyBoard(request.resource.data.boards[1])
+        && isFreshEmptyBoard(request.resource.data.boards[2])
+        && isFreshEmptyBoard(request.resource.data.boards[3])
+        && isNearServerTime(request.resource.data.createdAt)
+        && isNearServerTime(request.resource.data.updatedAt)
+        && isValidRoom(request.resource.data, roomCode);
+
+      allow update: if isValidRoom(request.resource.data, roomCode)
+        && (isHostManagingRoom()
+          || isGuestJoiningWaitingRoom()
+          || isActivePlayerSubmittingGuess()
+          || isParticipantAdvancingTimeout());
+
+      allow delete: if isHost() && resource.data.hostUid == request.auth.uid;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

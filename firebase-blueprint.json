@@ -1,0 +1,93 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Sala de Palabraduelo",
+      "description": "Sala multijugador por turnos con 4 tableros de 5 letras en español (sin PII de correo del anfitrión)",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Código único de la sala (4-8 caracteres alfanuméricos)",
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]{4,8}$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Nombre visible de la sala",
+          "maxLength": 40
+        },
+        "hostUid": {
+          "type": "string",
+          "description": "UID del anfitrión creador"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "playing", "finished"]
+        },
+        "players": {
+          "type": "object",
+          "description": "Mapa de UID a datos y puntuación del jugador (máx. 8)"
+        },
+        "playerOrder": {
+          "type": "array",
+          "description": "Orden de turnos round-robin de UIDs únicos"
+        },
+        "boards": {
+          "type": "array",
+          "description": "Lista exacta de 4 tableros de palabras secretas"
+        },
+        "currentTurnIndex": {
+          "type": "integer"
+        },
+        "currentTurnUid": {
+          "type": ["string", "null"]
+        },
+        "turnStartedAt": {
+          "type": "number"
+        },
+        "turnDurationSec": {
+          "type": "integer"
+        },
+        "consecutiveTimeouts": {
+          "type": "integer"
+        },
+        "roundNumber": {
+          "type": "integer"
+        },
+        "lastEvent": {
+          "type": ["object", "null"]
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "code",
+        "name",
+        "hostUid",
+        "status",
+        "players",
+        "playerOrder",
+        "boards",
+        "currentTurnIndex",
+        "currentTurnUid",
+        "turnStartedAt",
+        "turnDurationSec",
+        "consecutiveTimeouts",
+        "roundNumber",
+        "lastEvent",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomCode}": {
+      "schema": "Room",
+      "description": "Salas de juego creadas por el anfitrión y compartidas con invitados anónimos por código"
+    }
+  }
+}
