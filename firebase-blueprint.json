@@ -43,7 +43,9 @@
           "type": ["string", "null"]
         },
         "turnStartedAt": {
-          "type": "number"
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp del servidor (serverTimestamp()) al iniciar el turno"
         },
         "turnDurationSec": {
           "type": "integer"
@@ -58,10 +60,12 @@
           "type": ["object", "null"]
         },
         "createdAt": {
-          "type": "number"
+          "type": "string",
+          "format": "date-time"
         },
         "updatedAt": {
-          "type": "number"
+          "type": "string",
+          "format": "date-time"
         }
       },
       "required": [

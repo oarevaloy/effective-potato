@@ -6,8 +6,11 @@ import {
   onSnapshot,
   query,
   runTransaction,
+  serverTimestamp,
   setDoc,
+  Timestamp,
   where,
+  type DocumentData,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
@@ -36,6 +39,48 @@ function sanitizeName(name: string): string {
   return name.trim().slice(0, 24) || 'Jugador';
 }
 
+function toMillis(value: unknown, fallback = Date.now()): number {
+  if (value instanceof Timestamp) return value.toMillis();
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (
+    value &&
+    typeof value === 'object' &&
+    'toMillis' in value &&
+    typeof (value as { toMillis: unknown }).toMillis === 'function'
+  ) {
+    return (value as { toMillis: () => number }).toMillis();
+  }
+  return fallback;
+}
+
+function normalizeRoomDoc(raw: DocumentData): RoomDoc {
+  const rawPlayers = (raw.players ?? {}) as Record<string, DocumentData>;
+  const players: Record<string, PlayerInfo> = {};
+  for (const [uid, p] of Object.entries(rawPlayers)) {
+    players[uid] = {
+      ...(p as unknown as PlayerInfo),
+      joinedAt: toMillis(p.joinedAt),
+    };
+  }
+
+  const rawEvent = raw.lastEvent as DocumentData | null;
+  const lastEvent = rawEvent
+    ? {
+        ...(rawEvent as unknown as NonNullable<RoomDoc['lastEvent']>),
+        at: toMillis(rawEvent.at),
+      }
+    : null;
+
+  return {
+    ...(raw as unknown as RoomDoc),
+    players,
+    lastEvent,
+    turnStartedAt: toMillis(raw.turnStartedAt),
+    createdAt: toMillis(raw.createdAt),
+    updatedAt: toMillis(raw.updatedAt),
+  };
+}
+
 export async function createRoom(params: {
   name: string;
   hostUid: string;
@@ -46,17 +91,40 @@ export async function createRoom(params: {
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = generateRoomCode(6);
     const ref = doc(db, ROOMS_COLLECTION, code);
+    let existingExists = false;
     try {
       const existing = await getDoc(ref);
-      if (existing.exists()) continue;
-      const roomDoc = createNewRoomDoc({
-        code,
-        name: params.name.trim().slice(0, 40) || `Sala ${code}`,
-        hostUid: params.hostUid,
-        hostName: sanitizeName(params.hostName),
-        turnDurationSec: params.turnDurationSec ?? TURN_SECONDS,
-      });
-      await setDoc(ref, roomDoc);
+      existingExists = existing.exists();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `${ROOMS_COLLECTION}/${code}`);
+    }
+    if (existingExists) continue;
+
+    const clampedTurnSec = Math.min(120, Math.max(20, Math.round(params.turnDurationSec ?? TURN_SECONDS)));
+    const roomDoc = createNewRoomDoc({
+      code,
+      name: params.name.trim().slice(0, 40) || `Sala ${code}`,
+      hostUid: params.hostUid,
+      hostName: sanitizeName(params.hostName),
+      turnDurationSec: clampedTurnSec,
+    });
+
+    const hostRaw = roomDoc.players[params.hostUid];
+    const firestorePayload = {
+      ...roomDoc,
+      players: {
+        [params.hostUid]: {
+          ...hostRaw,
+          joinedAt: serverTimestamp(),
+        },
+      },
+      turnStartedAt: serverTimestamp(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    try {
+      await setDoc(ref, firestorePayload);
       return roomDoc;
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, `${ROOMS_COLLECTION}/${code}`);
@@ -80,7 +148,9 @@ export async function joinRoom(params: {
       if (!snap.exists()) {
         throw new Error(`No existe ninguna sala con el código "${normalizedCode}".`);
       }
-      const room = snap.data() as RoomDoc;
+      const raw = snap.data();
+      const rawPlayers = (raw.players ?? {}) as Record<string, DocumentData>;
+      const room = normalizeRoomDoc(raw);
       const cleanName = sanitizeName(params.displayName);
 
       if (room.players[params.uid]) {
@@ -91,16 +161,22 @@ export async function joinRoom(params: {
           ...room.players[params.uid],
           name: cleanName,
         };
-        const updated: RoomDoc = {
+        const nextRawPlayers = {
+          ...rawPlayers,
+          [params.uid]: {
+            ...rawPlayers[params.uid],
+            name: cleanName,
+          },
+        };
+        tx.update(ref, {
+          players: nextRawPlayers,
+          updatedAt: serverTimestamp(),
+        });
+        return {
           ...room,
           players: { ...room.players, [params.uid]: updatedPlayer },
           updatedAt: Date.now(),
         };
-        tx.update(ref, {
-          players: updated.players,
-          updatedAt: updated.updatedAt,
-        });
-        return updated;
       }
 
       if (room.status !== 'waiting') {
@@ -124,24 +200,28 @@ export async function joinRoom(params: {
         turnsPlayed: 0,
       };
 
-      const nextPlayers = { ...room.players, [params.uid]: newPlayer };
+      const nextRawPlayers = {
+        ...rawPlayers,
+        [params.uid]: {
+          ...newPlayer,
+          joinedAt: serverTimestamp(),
+        },
+      };
       const nextOrder = room.playerOrder.includes(params.uid)
         ? room.playerOrder
         : [...room.playerOrder, params.uid];
 
-      const updated: RoomDoc = {
+      tx.update(ref, {
+        players: nextRawPlayers,
+        playerOrder: nextOrder,
+        updatedAt: serverTimestamp(),
+      });
+      return {
         ...room,
-        players: nextPlayers,
+        players: { ...room.players, [params.uid]: newPlayer },
         playerOrder: nextOrder,
         updatedAt: Date.now(),
       };
-
-      tx.update(ref, {
-        players: nextPlayers,
-        playerOrder: nextOrder,
-        updatedAt: updated.updatedAt,
-      });
-      return updated;
     });
   } catch (err) {
     if (err instanceof Error && !err.message.includes('Missing or insufficient permissions')) {
@@ -158,27 +238,30 @@ export async function startRoomGame(code: string): Promise<void> {
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists()) throw new Error('La sala no existe.');
-      const room = snap.data() as RoomDoc;
+      const room = normalizeRoomDoc(snap.data());
       if (room.status !== 'waiting') return;
       const order = room.playerOrder.length > 0 ? room.playerOrder : Object.keys(room.players);
       if (order.length < 1) throw new Error('No hay jugadores en la sala.');
-      const now = Date.now();
-      const shuffled = [...order].sort(() => Math.random() - 0.5);
+      const shuffled = [...order];
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
       const firstUid = shuffled[0];
       tx.update(ref, {
         status: 'playing',
         playerOrder: shuffled,
         currentTurnIndex: 0,
         currentTurnUid: firstUid,
-        turnStartedAt: now,
+        turnStartedAt: serverTimestamp(),
         consecutiveTimeouts: 0,
         roundNumber: 1,
         lastEvent: {
           type: 'start',
           playerName: room.players[firstUid]?.name || 'Host',
-          at: now,
+          at: serverTimestamp(),
         },
-        updatedAt: now,
+        updatedAt: serverTimestamp(),
       });
     });
   } catch (err) {
@@ -193,10 +276,9 @@ export async function resetRoomGame(code: string): Promise<void> {
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists()) throw new Error('La sala no existe.');
-      const room = snap.data() as RoomDoc;
-      const now = Date.now();
-      const resetPlayers: Record<string, PlayerInfo> = {};
-      for (const [uid, p] of Object.entries(room.players)) {
+      const rawPlayers = (snap.data().players ?? {}) as Record<string, DocumentData>;
+      const resetPlayers: Record<string, DocumentData> = {};
+      for (const [uid, p] of Object.entries(rawPlayers)) {
         resetPlayers[uid] = { ...p, score: 0, wordsSolved: 0, turnsPlayed: 0 };
       }
       tx.update(ref, {
@@ -205,11 +287,11 @@ export async function resetRoomGame(code: string): Promise<void> {
         boards: createInitialBoards(),
         currentTurnIndex: 0,
         currentTurnUid: null,
-        turnStartedAt: now,
+        turnStartedAt: serverTimestamp(),
         consecutiveTimeouts: 0,
         roundNumber: 0,
         lastEvent: null,
-        updatedAt: now,
+        updatedAt: serverTimestamp(),
       });
     });
   } catch (err) {
@@ -239,7 +321,9 @@ export async function submitGuess(params: {
     return await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists()) throw new Error('La sala no existe.');
-      const room = snap.data() as RoomDoc;
+      const raw = snap.data();
+      const rawPlayers = (raw.players ?? {}) as Record<string, DocumentData>;
+      const room = normalizeRoomDoc(raw);
       const { nextRoom, breakdown } = applyGuessToRoom(
         room,
         params.playerUid,
@@ -247,17 +331,29 @@ export async function submitGuess(params: {
         params.word,
         Date.now()
       );
+      const updatedPlayer = nextRoom.players[params.playerUid];
+      const nextRawPlayers = {
+        ...rawPlayers,
+        [params.playerUid]: {
+          ...rawPlayers[params.playerUid],
+          score: updatedPlayer.score,
+          wordsSolved: updatedPlayer.wordsSolved,
+          turnsPlayed: updatedPlayer.turnsPlayed,
+        },
+      };
       tx.update(ref, {
         boards: nextRoom.boards,
-        players: nextRoom.players,
+        players: nextRawPlayers,
         status: nextRoom.status,
         currentTurnIndex: nextRoom.currentTurnIndex,
         currentTurnUid: nextRoom.currentTurnUid,
-        turnStartedAt: nextRoom.turnStartedAt,
+        turnStartedAt: serverTimestamp(),
         consecutiveTimeouts: nextRoom.consecutiveTimeouts,
         roundNumber: nextRoom.roundNumber,
-        lastEvent: nextRoom.lastEvent,
-        updatedAt: nextRoom.updatedAt,
+        lastEvent: nextRoom.lastEvent
+          ? { ...nextRoom.lastEvent, at: serverTimestamp() }
+          : null,
+        updatedAt: serverTimestamp(),
       });
       return { points: breakdown.total, isSolved: breakdown.isSolved };
     });
@@ -276,7 +372,7 @@ export async function advanceTurnOnTimeout(code: string, expectedRound: number):
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
       if (!snap.exists()) return;
-      const room = snap.data() as RoomDoc;
+      const room = normalizeRoomDoc(snap.data());
       if (room.status !== 'playing') return;
       if (room.roundNumber !== expectedRound) return;
       const elapsedSec = (Date.now() - room.turnStartedAt) / 1000;
@@ -287,11 +383,13 @@ export async function advanceTurnOnTimeout(code: string, expectedRound: number):
         status: nextRoom.status,
         currentTurnIndex: nextRoom.currentTurnIndex,
         currentTurnUid: nextRoom.currentTurnUid,
-        turnStartedAt: nextRoom.turnStartedAt,
+        turnStartedAt: serverTimestamp(),
         consecutiveTimeouts: nextRoom.consecutiveTimeouts,
         roundNumber: nextRoom.roundNumber,
-        lastEvent: nextRoom.lastEvent,
-        updatedAt: nextRoom.updatedAt,
+        lastEvent: nextRoom.lastEvent
+          ? { ...nextRoom.lastEvent, at: serverTimestamp() }
+          : null,
+        updatedAt: serverTimestamp(),
       });
     });
   } catch (err) {
@@ -314,7 +412,7 @@ export function subscribeToRoom(
         onData(null);
         return;
       }
-      onData(snap.data() as RoomDoc);
+      onData(normalizeRoomDoc(snap.data({ serverTimestamps: 'estimate' })));
     },
     (err) => {
       try {
@@ -335,7 +433,7 @@ export function subscribeToHostRooms(
     q,
     (snap) => {
       const list = snap.docs
-        .map((d) => d.data() as RoomDoc)
+        .map((d) => normalizeRoomDoc(d.data({ serverTimestamps: 'estimate' })))
         .sort((a, b) => b.createdAt - a.createdAt);
       onData(list);
     },
