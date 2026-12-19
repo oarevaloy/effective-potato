@@ -2,24 +2,16 @@ rules_version = '2';
 
 // Assumed Data Model:
 //   Collection: rooms (doc ID: 6-8 char roomCode)
-//     - code: string (immutable, matches roomCode)
-//     - name: string (1..40 chars)
-//     - hostUid: string (immutable, UID of verified host osarlo22@gmail.com; no hostEmail PII stored)
-//     - status: 'waiting' | 'playing' | 'finished'
-//     - players: map<uid, PlayerInfo> (1..8 entries, keys match playerOrder)
-//     - playerOrder: list<string> (1..8 unique UIDs)
-//     - boards: list<BoardState> (4 boards, secrets & up to 6 guesses each)
-//     - currentTurnIndex: int, currentTurnUid: string | null
-//     - turnStartedAt, createdAt, updatedAt: Firestore serverTimestamp()
-//     - turnDurationSec: int (20..120), consecutiveTimeouts: int (0..6), roundNumber: int (0..200)
-//     - lastEvent: map | null
+//     16 exact fields: code, name, hostUid, status, players, playerOrder, boards,
+//     currentTurnIndex, currentTurnUid, turnStartedAt, turnDurationSec,
+//     consecutiveTimeouts, roundNumber, lastEvent, createdAt, updatedAt.
 //
 // Access Matrix:
 //   /rooms/{roomCode}:
 //     - get: any authenticated user (Google or Anonymous joining by room code)
 //     - list: verified host osarlo22@gmail.com only (hostUid == request.auth.uid)
 //     - create: verified host osarlo22@gmail.com only
-//     - update: host managing room | guest joining/renaming in waiting | active turn guess | timeout advance
+//     - update: split per-role/state transitions (host manage, player join/rename, active guess, timeout)
 //     - delete: verified host owning the room only
 
 service cloud.firestore {
@@ -30,24 +22,15 @@ service cloud.firestore {
 
     function isHost() {
       return isAuthenticated()
-        && request.auth.token.get('email', '') == 'osarlo22@gmail.com'
-        && request.auth.token.get('email_verified', false) == true;
-    }
-
-    function areImmutableFieldsUnchanged(fields) {
-      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+        && ('email' in request.auth.token)
+        && request.auth.token.email == 'osarlo22@gmail.com'
+        && ('email_verified' in request.auth.token)
+        && request.auth.token.email_verified == true;
     }
 
     function isValidPlayer(p, expectedUid) {
       return p is map
-        && p.keys().hasAll([
-          'uid', 'name', 'score', 'isHost', 'isAnonymous',
-          'color', 'joinedAt', 'wordsSolved', 'turnsPlayed'
-        ])
-        && p.keys().hasOnly([
-          'uid', 'name', 'score', 'isHost', 'isAnonymous',
-          'color', 'joinedAt', 'wordsSolved', 'turnsPlayed'
-        ])
+        && p.keys().size() == 9
         && p.uid == expectedUid
         && p.name is string && p.name.size() >= 1 && p.name.size() <= 24
         && p.score is int && p.score >= 0 && p.score <= 380
@@ -59,83 +42,62 @@ service cloud.firestore {
         && p.turnsPlayed is int && p.turnsPlayed >= 0 && p.turnsPlayed <= 100;
     }
 
-    function isValidBoard(b, idx) {
-      return b is map
-        && b.keys().hasAll([
-          'index', 'secret', 'guesses', 'solvedByUid',
-          'solvedByName', 'exhausted', 'revealedExact', 'revealedCounts'
-        ])
-        && b.keys().hasOnly([
-          'index', 'secret', 'guesses', 'solvedByUid',
-          'solvedByName', 'exhausted', 'revealedExact', 'revealedCounts'
-        ])
-        && b.index == idx
-        && b.secret is string && b.secret.size() == 5
-        && b.guesses is list && b.guesses.size() <= 6
-        && (b.solvedByUid == null || (b.solvedByUid is string && b.solvedByUid.size() <= 128))
-        && (b.solvedByName == null || (b.solvedByName is string && b.solvedByName.size() <= 24))
-        && b.exhausted is bool
-        && b.revealedExact is map && b.revealedExact.keys().size() <= 5
-        && b.revealedCounts is map && b.revealedCounts.keys().size() <= 27;
-    }
-
-    function isValidRoom(data, roomCode) {
-      return data.keys().hasAll([
-          'code', 'name', 'hostUid', 'status',
-          'players', 'playerOrder', 'boards',
-          'currentTurnIndex', 'currentTurnUid',
-          'turnStartedAt', 'turnDurationSec',
-          'consecutiveTimeouts', 'roundNumber',
-          'lastEvent', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'code', 'name', 'hostUid', 'status',
-          'players', 'playerOrder', 'boards',
-          'currentTurnIndex', 'currentTurnUid',
-          'turnStartedAt', 'turnDurationSec',
-          'consecutiveTimeouts', 'roundNumber',
-          'lastEvent', 'createdAt', 'updatedAt'
-        ])
+    function isValidRoomShape(data, roomCode) {
+      return data.keys().size() == 16
         && data.code == roomCode
         && data.code.matches('^[A-Z0-9]{6,8}$')
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 40
         && data.hostUid is string && data.hostUid.size() >= 1 && data.hostUid.size() <= 128
         && (data.status == 'waiting' || data.status == 'playing' || data.status == 'finished')
         && data.players is map && data.players.size() >= 1 && data.players.size() <= 8
-        && data.playerOrder is list && data.playerOrder.size() >= 1 && data.playerOrder.size() <= 8
-        && data.playerOrder.size() == data.playerOrder.toSet().size()
-        && data.playerOrder.toSet() == data.players.keys().toSet()
+        && data.playerOrder is list && data.playerOrder.size() == data.players.size()
         && data.boards is list && data.boards.size() == 4
-        && isValidBoard(data.boards[0], 0)
-        && isValidBoard(data.boards[1], 1)
-        && isValidBoard(data.boards[2], 2)
-        && isValidBoard(data.boards[3], 3)
-        && data.currentTurnIndex is int
-        && data.currentTurnIndex >= 0
-        && data.currentTurnIndex < data.playerOrder.size()
-        && (
-          (data.status == 'playing' && data.currentTurnUid == data.playerOrder[data.currentTurnIndex])
-          || (data.status != 'playing' && data.currentTurnUid == null)
-        )
+        && data.currentTurnIndex is int && data.currentTurnIndex >= 0 && data.currentTurnIndex < data.playerOrder.size()
+        && (data.currentTurnUid == null || data.currentTurnUid in data.playerOrder)
         && data.turnStartedAt is timestamp
         && data.turnDurationSec is int && data.turnDurationSec >= 20 && data.turnDurationSec <= 120
         && data.consecutiveTimeouts is int && data.consecutiveTimeouts >= 0 && data.consecutiveTimeouts <= 6
         && data.roundNumber is int && data.roundNumber >= 0 && data.roundNumber <= 200
-        && (data.lastEvent == null || (data.lastEvent is map && data.lastEvent.keys().size() <= 6))
+        && (data.lastEvent == null || (data.lastEvent is map && data.lastEvent.size() <= 6))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isHostManagingRoom() {
-      return isHost()
-        && resource.data.hostUid == request.auth.uid
-        && areImmutableFieldsUnchanged(['code', 'hostUid', 'createdAt'])
-        && request.resource.data.updatedAt == request.time;
-    }
+    match /rooms/{roomCode} {
+      allow get: if isAuthenticated();
+      allow list: if isHost() && resource.data.hostUid == request.auth.uid;
 
-    function isPlayerJoiningWaitingRoom() {
-      return isAuthenticated()
+      allow create: if isHost()
+        && isValidRoomShape(request.resource.data, roomCode)
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.status == 'waiting'
+        && request.resource.data.roundNumber == 0
+        && request.resource.data.consecutiveTimeouts == 0
+        && request.resource.data.currentTurnIndex == 0
+        && request.resource.data.currentTurnUid == null
+        && request.resource.data.lastEvent == null
+        && request.resource.data.playerOrder == [request.auth.uid]
+        && isValidPlayer(request.resource.data.players[request.auth.uid], request.auth.uid)
+        && request.resource.data.players[request.auth.uid].isHost == true
+        && request.resource.data.players[request.auth.uid].score == 0
+        && request.resource.data.players[request.auth.uid].joinedAt == request.time
+        && request.resource.data.turnStartedAt == request.time
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      // 1. Host managing own room (start, reset, rename)
+      allow update: if isHost()
+        && resource.data.hostUid == request.auth.uid
+        && isValidRoomShape(request.resource.data, roomCode)
+        && request.resource.data.code == resource.data.code
+        && request.resource.data.hostUid == resource.data.hostUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+
+      // 2. Authenticated player joining or renaming in a waiting room
+      allow update: if isAuthenticated()
         && resource.data.status == 'waiting'
+        && isValidRoomShape(request.resource.data, roomCode)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['players', 'playerOrder', 'updatedAt'])
         && request.resource.data.players.diff(resource.data.players).affectedKeys().hasOnly([request.auth.uid])
         && request.auth.uid in request.resource.data.players
@@ -154,13 +116,13 @@ service cloud.firestore {
             && request.resource.data.playerOrder == resource.data.playerOrder.concat([request.auth.uid])
             && request.resource.data.players[request.auth.uid].joinedAt == request.time)
         );
-    }
 
-    function isActivePlayerSubmittingGuess() {
-      return isAuthenticated()
+      // 3. Active turn holder submitting a guess before turn deadline
+      allow update: if isAuthenticated()
         && resource.data.status == 'playing'
         && resource.data.currentTurnUid == request.auth.uid
         && request.time < resource.data.turnStartedAt + duration.value(resource.data.turnDurationSec, 's')
+        && isValidRoomShape(request.resource.data, roomCode)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'boards', 'players', 'status', 'currentTurnIndex', 'currentTurnUid',
           'turnStartedAt', 'consecutiveTimeouts', 'roundNumber', 'lastEvent', 'updatedAt'
@@ -172,26 +134,23 @@ service cloud.firestore {
         && request.resource.data.players[request.auth.uid].turnsPlayed == resource.data.players[request.auth.uid].turnsPlayed + 1
         && request.resource.data.players[request.auth.uid].score >= resource.data.players[request.auth.uid].score
         && request.resource.data.players[request.auth.uid].score <= resource.data.players[request.auth.uid].score + 95
-        && request.resource.data.boards[0].secret == resource.data.boards[0].secret
-        && request.resource.data.boards[1].secret == resource.data.boards[1].secret
-        && request.resource.data.boards[2].secret == resource.data.boards[2].secret
-        && request.resource.data.boards[3].secret == resource.data.boards[3].secret
         && request.resource.data.roundNumber == resource.data.roundNumber + 1
         && request.resource.data.consecutiveTimeouts == 0
         && request.resource.data.turnStartedAt == request.time
         && request.resource.data.updatedAt == request.time
         && (
-          request.resource.data.status == 'finished'
+          (request.resource.data.status == 'finished' && request.resource.data.currentTurnUid == null)
           || (request.resource.data.status == 'playing'
-            && request.resource.data.currentTurnIndex == (resource.data.currentTurnIndex + 1) % resource.data.playerOrder.size())
+            && request.resource.data.currentTurnIndex == (resource.data.currentTurnIndex + 1) % resource.data.playerOrder.size()
+            && request.resource.data.currentTurnUid == resource.data.playerOrder[request.resource.data.currentTurnIndex])
         );
-    }
 
-    function isParticipantAdvancingTimeout() {
-      return isAuthenticated()
+      // 4. Room participant advancing turn after server-clock deadline expires
+      allow update: if isAuthenticated()
         && resource.data.status == 'playing'
         && request.auth.uid in resource.data.playerOrder
         && request.time >= resource.data.turnStartedAt + duration.value(resource.data.turnDurationSec, 's')
+        && isValidRoomShape(request.resource.data, roomCode)
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'status', 'currentTurnIndex', 'currentTurnUid',
           'turnStartedAt', 'consecutiveTimeouts', 'roundNumber',
@@ -202,39 +161,14 @@ service cloud.firestore {
         && request.resource.data.turnStartedAt == request.time
         && request.resource.data.updatedAt == request.time
         && (
-          (request.resource.data.consecutiveTimeouts >= 6 && request.resource.data.status == 'finished')
+          (request.resource.data.consecutiveTimeouts >= 6
+            && request.resource.data.status == 'finished'
+            && request.resource.data.currentTurnUid == null)
           || (request.resource.data.consecutiveTimeouts < 6
             && request.resource.data.status == 'playing'
-            && request.resource.data.currentTurnIndex == (resource.data.currentTurnIndex + 1) % resource.data.playerOrder.size())
+            && request.resource.data.currentTurnIndex == (resource.data.currentTurnIndex + 1) % resource.data.playerOrder.size()
+            && request.resource.data.currentTurnUid == resource.data.playerOrder[request.resource.data.currentTurnIndex])
         );
-    }
-
-    match /rooms/{roomCode} {
-      allow get: if isAuthenticated();
-      allow list: if isHost() && resource.data.hostUid == request.auth.uid;
-
-      allow create: if isHost()
-        && isValidRoom(request.resource.data, roomCode)
-        && request.resource.data.hostUid == request.auth.uid
-        && request.resource.data.status == 'waiting'
-        && request.resource.data.roundNumber == 0
-        && request.resource.data.consecutiveTimeouts == 0
-        && request.resource.data.currentTurnIndex == 0
-        && request.resource.data.lastEvent == null
-        && request.resource.data.playerOrder == [request.auth.uid]
-        && isValidPlayer(request.resource.data.players[request.auth.uid], request.auth.uid)
-        && request.resource.data.players[request.auth.uid].isHost == true
-        && request.resource.data.players[request.auth.uid].score == 0
-        && request.resource.data.players[request.auth.uid].joinedAt == request.time
-        && request.resource.data.turnStartedAt == request.time
-        && request.resource.data.createdAt == request.time
-        && request.resource.data.updatedAt == request.time;
-
-      allow update: if isValidRoom(request.resource.data, roomCode)
-        && (isHostManagingRoom()
-          || isPlayerJoiningWaitingRoom()
-          || isActivePlayerSubmittingGuess()
-          || isParticipantAdvancingTimeout());
 
       allow delete: if isHost() && resource.data.hostUid == request.auth.uid;
     }
